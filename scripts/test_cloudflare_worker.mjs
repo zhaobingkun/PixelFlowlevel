@@ -29,6 +29,10 @@ if (typeof globalThis.Headers === "undefined") {
     set(name, value) {
       this.values.set(name.toLowerCase(), String(value));
     }
+
+    delete(name) {
+      this.values.delete(name.toLowerCase());
+    }
   };
 }
 
@@ -98,13 +102,28 @@ const env = {
   },
 };
 
-async function fetchPath(pathname, hostname = "pixelflowlevel.app") {
-  return worker.fetch(new Request(`https://${hostname}${pathname}`), env);
+async function fetchPath(
+  pathname,
+  hostname = "pixelflowlevel.app",
+  options = {}
+) {
+  const req = new Request(`https://${hostname}${pathname}`, {
+    method: options.method || "GET",
+    headers: options.headers || {},
+  });
+  if (options.cf) {
+    Object.defineProperty(req, "cf", { value: options.cf });
+  }
+  return worker.fetch(req, env);
 }
 
 let response = await fetchPath("/");
 assert.equal(response.status, 200);
-assert.match(await response.text(), /Pixel Flow/i);
+const homeHtml = await response.text();
+assert.match(homeHtml, /Pixel Flow/i);
+assert.match(homeHtml, /MIN_VISIBLE_MS_FOR_ADS = 4000/);
+assert.match(homeHtml, /America\/Sao_Paulo/);
+assert.doesNotMatch(homeHtml, /cancelTimerAndLoad/);
 assert.equal(response.headers.get("x-content-type-options"), "nosniff");
 
 response = await fetchPath("/levels.html");
@@ -116,6 +135,9 @@ assert.match(await response.text(), /^\d+/m);
 
 response = await fetchPath("/level/1/");
 assert.equal(response.status, 200);
+const levelHtml = await response.text();
+assert.match(levelHtml, /isAdsPermanentlyBlocked/);
+assert.doesNotMatch(levelHtml, /cancelTimerAndLoad/);
 
 response = await fetchPath("/level/1");
 assert.equal(response.status, 308);
@@ -131,10 +153,54 @@ assert.equal(response.headers.get("location"), "https://pixelflowlevel.app/");
 
 response = await fetchPath("/level/999999/");
 assert.equal(response.status, 404);
-assert.match(await response.text(), /404|not found/i);
+const notFoundHtml = await response.text();
+assert.match(notFoundHtml, /404|not found/i);
+assert.match(notFoundHtml, /data-adsense="off"/);
 
 response = await fetchPath("/", "www.pixelflowlevel.app");
 assert.equal(response.status, 308);
 assert.equal(response.headers.get("location"), "https://pixelflowlevel.app/");
 
-console.log("Cloudflare Worker routing tests passed");
+// Edge country & language blocking checks
+for (const country of ["BR", "SG", "CN", "VN", "AR", "PK"]) {
+  response = await fetchPath("/level/1/", "pixelflowlevel.app", { cf: { country } });
+  assert.equal(response.status, 403, `expected 403 for country ${country}`);
+  assert.equal(response.headers.get("x-pf-block"), `country:${country}`);
+  assert.doesNotMatch(await response.text(), /adsbygoogle|gtag/i);
+}
+
+response = await fetchPath("/level/1/", "pixelflowlevel.app", {
+  cf: { country: "US" },
+  headers: { "Accept-Language": "pt-BR,pt;q=0.9,en-US;q=0.8" },
+});
+assert.equal(response.status, 403);
+assert.equal(response.headers.get("x-pf-block"), "lang:pt-br");
+
+response = await fetchPath("/level/1/", "pixelflowlevel.app", {
+  cf: { country: "US" },
+  headers: { "Accept-Language": "es-AR,es;q=0.9,en;q=0.7" },
+});
+assert.equal(response.status, 403);
+assert.equal(response.headers.get("x-pf-block"), "lang:es-ar");
+
+// Normal US / en-US visitors pass cleanly
+response = await fetchPath("/level/1/", "pixelflowlevel.app", {
+  cf: { country: "US" },
+  headers: { "Accept-Language": "en-US,en;q=0.9,pt-BR;q=0.3" },
+});
+assert.equal(response.status, 200);
+
+// Exempt technical files remain accessible for crawlers and AdSense verification
+for (const exemptPath of ["/robots.txt", "/ads.txt", "/sitemap.xml"]) {
+  response = await fetchPath(exemptPath, "pixelflowlevel.app", {
+    cf: { country: "BR" },
+    headers: { "Accept-Language": "pt-BR" },
+  });
+  assert.equal(response.status, 200, `expected 200 for exempt path ${exemptPath}`);
+}
+
+// HEAD requests on HTML do not fail
+response = await fetchPath("/", "pixelflowlevel.app", { method: "HEAD", cf: { country: "US" } });
+assert.equal(response.status, 200);
+
+console.log("Cloudflare Worker routing and IVT-hardening tests passed");

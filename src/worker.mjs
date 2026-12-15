@@ -1,5 +1,200 @@
 const CANONICAL_HOST = "pixelflowlevel.app";
 
+const BLOCKED_COUNTRIES = new Set(["BR", "SG", "CN", "VN", "AR", "PK"]);
+const BLOCKED_PRIMARY_LANGUAGES = new Set(["pt-br", "es-ar"]);
+const EDGE_EXEMPT_PATHS = new Set(["/robots.txt", "/ads.txt", "/sitemap.xml"]);
+
+const LEGACY_GOOGLE_LOADER_RE =
+  /<script>\s*window\.__pf_load_google\s*=[\s\S]*?<\/script>/;
+
+const HARDENED_GOOGLE_LOADER_SCRIPT = `<script>
+  (function () {
+    const CANONICAL_HOST = 'pixelflowlevel.app';
+    const BLOCKED_LANGUAGES = ['pt-br', 'es-ar', 'ur-pk'];
+    const BLOCKED_TIMEZONES = new Set([
+      'America/Sao_Paulo',
+      'America/Fortaleza',
+      'America/Recife',
+      'America/Bahia',
+      'America/Belem',
+      'America/Manaus',
+      'America/Cuiaba',
+      'America/Campo_Grande',
+      'America/Porto_Velho',
+      'America/Boa_Vista',
+      'America/Rio_Branco',
+      'America/Noronha',
+      'America/Maceio',
+      'America/Araguaina',
+      'America/Santarem',
+      'America/Eirunepe',
+      'America/Buenos_Aires',
+      'Asia/Karachi',
+      'Asia/Singapore',
+      'Asia/Ho_Chi_Minh',
+      'Asia/Saigon',
+      'Asia/Shanghai',
+      'Asia/Chongqing',
+      'Asia/Harbin',
+      'Asia/Urumqi'
+    ]);
+
+    function isAutomatedBrowser() {
+      const ua = navigator.userAgent || '';
+      if (navigator.webdriver) return true;
+      if (window.__nightmare || window._phantom || window.callPhantom) return true;
+      if (/HeadlessChrome|PhantomJS|Playwright|Puppeteer/i.test(ua)) return true;
+      return false;
+    }
+
+    function isAndroidWebView() {
+      const ua = navigator.userAgent || '';
+      return /Android/i.test(ua) && (
+        ua.includes('; wv)') ||
+        ua.includes(' wv)') ||
+        (ua.includes('Version/4.0') && ua.includes('Chrome/'))
+      );
+    }
+
+    function hasBlockedLocaleOrTimezone() {
+      const primaryLang = (
+        (Array.isArray(navigator.languages) && navigator.languages[0]) ||
+        navigator.language ||
+        ''
+      ).toLowerCase();
+      if (BLOCKED_LANGUAGES.some((tag) => primaryLang === tag || primaryLang.startsWith(tag + '-'))) {
+        return true;
+      }
+      try {
+        const tz = Intl.DateTimeFormat().resolvedOptions().timeZone || '';
+        if (BLOCKED_TIMEZONES.has(tz) || tz.startsWith('America/Argentina/')) {
+          return true;
+        }
+      } catch (e) {
+        /* ignore timezone lookup errors */
+      }
+      return false;
+    }
+
+    function isCanonicalProductionHost() {
+      return window.location.hostname === CANONICAL_HOST;
+    }
+
+    function isAdsPermanentlyBlocked() {
+      if (!isCanonicalProductionHost()) return true;
+      if (document.body && document.body.dataset.adsense === 'off') return true;
+      if (isAutomatedBrowser() || isAndroidWebView() || hasBlockedLocaleOrTimezone()) return true;
+      return false;
+    }
+
+    function canLoadAds() {
+      if (isAdsPermanentlyBlocked()) return false;
+      if (document.visibilityState && document.visibilityState !== 'visible') return false;
+      return true;
+    }
+
+    function loadGtag() {
+      if (window.__pf_gtag_loaded) return;
+      if (!isCanonicalProductionHost() || isAutomatedBrowser()) return;
+      window.__pf_gtag_loaded = true;
+      const gtagScript = document.createElement('script');
+      gtagScript.async = true;
+      gtagScript.src = 'https://www.googletagmanager.com/gtag/js?id=G-HCVTYH1N52';
+      gtagScript.onload = () => {
+        window.dataLayer = window.dataLayer || [];
+        function gtag() { dataLayer.push(arguments); }
+        window.gtag = gtag;
+        gtag('js', new Date());
+        gtag('config', 'G-HCVTYH1N52');
+      };
+      document.head.appendChild(gtagScript);
+    }
+
+    function loadAds() {
+      if (window.__pf_ads_loaded) return;
+      if (!canLoadAds()) return;
+      window.__pf_ads_loaded = true;
+      const ads = document.createElement('script');
+      ads.async = true;
+      ads.src = 'https://pagead2.googlesyndication.com/pagead/js/adsbygoogle.js?client=ca-pub-6428701926694635';
+      ads.crossOrigin = 'anonymous';
+      document.head.appendChild(ads);
+    }
+
+    window.__pf_load_google = function (options = {}) {
+      window.__pf_google_loaded = true;
+      if (!options.skipAds) {
+        loadAds();
+      }
+      loadGtag();
+    };
+
+    window.addEventListener('load', () => {
+      if (!isCanonicalProductionHost() || isAutomatedBrowser()) return;
+
+      const MIN_VISIBLE_MS_FOR_ADS = 4000;
+      const FALLBACK_VISIBLE_MS_FOR_ADS = 8000;
+      const GTAG_DELAY_MS = 2500;
+      const initialScrollY = window.scrollY || 0;
+
+      let visibleMs = 0;
+      let lastVisibleAt = document.visibilityState === 'visible' ? Date.now() : null;
+      let hasMeaningfulInteraction = false;
+
+      function currentVisibleMs() {
+        if (lastVisibleAt === null) return visibleMs;
+        return visibleMs + Math.max(0, Date.now() - lastVisibleAt);
+      }
+
+      function evaluate() {
+        const elapsed = currentVisibleMs();
+        if (!window.__pf_gtag_loaded && (hasMeaningfulInteraction || elapsed >= GTAG_DELAY_MS)) {
+          loadGtag();
+        }
+        if (
+          !window.__pf_ads_loaded &&
+          ((hasMeaningfulInteraction && elapsed >= MIN_VISIBLE_MS_FOR_ADS) ||
+            elapsed >= FALLBACK_VISIBLE_MS_FOR_ADS)
+        ) {
+          loadAds();
+        }
+        if (window.__pf_gtag_loaded && (window.__pf_ads_loaded || isAdsPermanentlyBlocked())) {
+          clearInterval(ticker);
+        }
+      }
+
+      function onRealInteraction() {
+        hasMeaningfulInteraction = true;
+        evaluate();
+      }
+
+      function onScroll() {
+        if (Math.abs((window.scrollY || 0) - initialScrollY) >= 120) {
+          hasMeaningfulInteraction = true;
+          window.removeEventListener('scroll', onScroll);
+          evaluate();
+        }
+      }
+
+      document.addEventListener('visibilitychange', () => {
+        if (document.visibilityState === 'visible') {
+          if (lastVisibleAt === null) lastVisibleAt = Date.now();
+          evaluate();
+        } else if (lastVisibleAt !== null) {
+          visibleMs += Math.max(0, Date.now() - lastVisibleAt);
+          lastVisibleAt = null;
+        }
+      });
+
+      window.addEventListener('pointerdown', onRealInteraction, { once: true, passive: true });
+      window.addEventListener('keydown', onRealInteraction, { once: true, passive: true });
+      window.addEventListener('scroll', onScroll, { passive: true });
+
+      const ticker = setInterval(evaluate, 500);
+    });
+  })();
+</script>`;
+
 function redirect(url) {
   return Response.redirect(url.toString(), 308);
 }
@@ -10,11 +205,103 @@ function assetRequest(request, pathname) {
   return new Request(url, request);
 }
 
-function withSecurityHeaders(response) {
+function withSecurityHeaders(response, extraHeaders = {}) {
   const headers = new Headers(response.headers);
   headers.set("X-Content-Type-Options", "nosniff");
   headers.set("Referrer-Policy", "strict-origin-when-cross-origin");
+  for (const [key, value] of Object.entries(extraHeaders)) {
+    headers.set(key, value);
+  }
   return new Response(response.body, {
+    status: response.status,
+    statusText: response.statusText,
+    headers,
+  });
+}
+
+function getBlockedPrimaryLanguage(acceptLanguage) {
+  if (!acceptLanguage) return null;
+  let bestLang = "";
+  let bestQ = -1;
+
+  for (const part of acceptLanguage.split(",")) {
+    const trimmed = part.trim();
+    if (!trimmed) continue;
+    const segments = trimmed.split(";").map((s) => s.trim());
+    const lang = (segments[0] || "").toLowerCase();
+    if (!lang || lang === "*") continue;
+
+    let q = 1;
+    for (const param of segments.slice(1)) {
+      if (param.toLowerCase().startsWith("q=")) {
+        const parsed = Number.parseFloat(param.slice(2));
+        if (!Number.isNaN(parsed)) q = parsed;
+      }
+    }
+    if (q > bestQ) {
+      bestQ = q;
+      bestLang = lang;
+    }
+  }
+
+  if (bestQ <= 0 || !bestLang) return null;
+  for (const blocked of BLOCKED_PRIMARY_LANGUAGES) {
+    if (bestLang === blocked || bestLang.startsWith(`${blocked}-`)) {
+      return blocked;
+    }
+  }
+  return null;
+}
+
+function getEdgeBlockReason(request, pathname) {
+  if (EDGE_EXEMPT_PATHS.has(pathname)) {
+    return null;
+  }
+
+  const cfCountry = (request.cf?.country || "").toUpperCase();
+  if (cfCountry && BLOCKED_COUNTRIES.has(cfCountry)) {
+    return `country:${cfCountry}`;
+  }
+
+  const blockedLang = getBlockedPrimaryLanguage(
+    request.headers?.get?.("accept-language") || ""
+  );
+  if (blockedLang) {
+    return `lang:${blockedLang}`;
+  }
+
+  return null;
+}
+
+function isHtmlResponse(response) {
+  const contentType = response.headers.get("content-type") || "";
+  return contentType.toLowerCase().includes("text/html");
+}
+
+async function applyHardenedHtmlLoader(request, response) {
+  if (request.method === "HEAD" || !isHtmlResponse(response)) {
+    return response;
+  }
+
+  const html = await response.text();
+  if (!LEGACY_GOOGLE_LOADER_RE.test(html)) {
+    return new Response(html, {
+      status: response.status,
+      statusText: response.statusText,
+      headers: response.headers,
+    });
+  }
+
+  let updatedHtml = html.replace(LEGACY_GOOGLE_LOADER_RE, HARDENED_GOOGLE_LOADER_SCRIPT);
+  if (response.status === 404 && !/data-adsense=["']off["']/i.test(updatedHtml)) {
+    updatedHtml = updatedHtml.replace(/<body(\b[^>]*)>/i, '<body$1 data-adsense="off">');
+  }
+
+  const headers = new Headers(response.headers);
+  headers.delete("content-length");
+  headers.delete("etag");
+
+  return new Response(updatedHtml, {
     status: response.status,
     statusText: response.statusText,
     headers,
@@ -24,6 +311,20 @@ function withSecurityHeaders(response) {
 export default {
   async fetch(request, env) {
     const url = new URL(request.url);
+
+    const blockReason = getEdgeBlockReason(request, url.pathname);
+    if (blockReason) {
+      return withSecurityHeaders(
+        new Response("Forbidden", {
+          status: 403,
+          headers: {
+            "Content-Type": "text/plain; charset=UTF-8",
+            "Cache-Control": "no-store",
+            "X-PF-Block": blockReason,
+          },
+        })
+      );
+    }
 
     if (url.hostname === `www.${CANONICAL_HOST}`) {
       url.hostname = CANONICAL_HOST;
@@ -60,6 +361,7 @@ export default {
       });
     }
 
+    response = await applyHardenedHtmlLoader(request, response);
     return withSecurityHeaders(response);
   },
 };
