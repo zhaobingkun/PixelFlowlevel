@@ -7,6 +7,10 @@ const EDGE_EXEMPT_PATHS = new Set(["/robots.txt", "/ads.txt", "/sitemap.xml"]);
 const LEGACY_GOOGLE_LOADER_RE =
   /<script>\s*window\.__pf_load_google\s*=[\s\S]*?<\/script>/;
 
+const KNOWN_GOOD_BOT_UA_RE =
+  /bot|crawl|spider|google|bing|applebot|mediapartners|adsbot|facebookexternalhit|twitterbot|slurp|yandex|duckduck|lighthouse|pagespeed/i;
+const MODERN_CHROME_UA_RE = /\bChrome\/(\d+)\./i;
+
 const HARDENED_GOOGLE_LOADER_SCRIPT = `<script>
   (function () {
     const CANONICAL_HOST = 'pixelflowlevel.app';
@@ -80,8 +84,13 @@ const HARDENED_GOOGLE_LOADER_SCRIPT = `<script>
       return window.location.hostname === CANONICAL_HOST;
     }
 
+    function isAnalyticsDisabledByEdge() {
+      return Boolean(document.body && document.body.dataset.pfBotGate === '1');
+    }
+
     function isAdsPermanentlyBlocked() {
       if (!isCanonicalProductionHost()) return true;
+      if (isAnalyticsDisabledByEdge()) return true;
       if (document.body && document.body.dataset.adsense === 'off') return true;
       if (isAutomatedBrowser() || isAndroidWebView() || hasBlockedLocaleOrTimezone()) return true;
       return false;
@@ -95,7 +104,7 @@ const HARDENED_GOOGLE_LOADER_SCRIPT = `<script>
 
     function loadGtag() {
       if (window.__pf_gtag_loaded) return;
-      if (!isCanonicalProductionHost() || isAutomatedBrowser()) return;
+      if (!isCanonicalProductionHost() || isAutomatedBrowser() || isAnalyticsDisabledByEdge()) return;
       window.__pf_gtag_loaded = true;
       const gtagScript = document.createElement('script');
       gtagScript.async = true;
@@ -130,11 +139,11 @@ const HARDENED_GOOGLE_LOADER_SCRIPT = `<script>
     };
 
     window.addEventListener('load', () => {
-      if (!isCanonicalProductionHost() || isAutomatedBrowser()) return;
+      if (!isCanonicalProductionHost() || isAutomatedBrowser() || isAnalyticsDisabledByEdge()) return;
 
       const MIN_VISIBLE_MS_FOR_ADS = 4000;
-      const FALLBACK_VISIBLE_MS_FOR_ADS = 8000;
-      const GTAG_DELAY_MS = 2500;
+      const MIN_SCROLL_PX_FOR_INTERACTION = 150;
+      const GTAG_DELAY_MS = 3000;
       const initialScrollY = window.scrollY || 0;
 
       let visibleMs = 0;
@@ -153,8 +162,8 @@ const HARDENED_GOOGLE_LOADER_SCRIPT = `<script>
         }
         if (
           !window.__pf_ads_loaded &&
-          ((hasMeaningfulInteraction && elapsed >= MIN_VISIBLE_MS_FOR_ADS) ||
-            elapsed >= FALLBACK_VISIBLE_MS_FOR_ADS)
+          hasMeaningfulInteraction &&
+          elapsed >= MIN_VISIBLE_MS_FOR_ADS
         ) {
           loadAds();
         }
@@ -169,7 +178,7 @@ const HARDENED_GOOGLE_LOADER_SCRIPT = `<script>
       }
 
       function onScroll() {
-        if (Math.abs((window.scrollY || 0) - initialScrollY) >= 120) {
+        if (Math.abs((window.scrollY || 0) - initialScrollY) >= MIN_SCROLL_PX_FOR_INTERACTION) {
           hasMeaningfulInteraction = true;
           window.removeEventListener('scroll', onScroll);
           evaluate();
@@ -273,6 +282,22 @@ function getEdgeBlockReason(request, pathname) {
   return null;
 }
 
+function isSuspiciousSpoofedChrome(request) {
+  const ua = request.headers?.get?.("user-agent") || "";
+  if (!ua || KNOWN_GOOD_BOT_UA_RE.test(ua)) {
+    return false;
+  }
+  const match = ua.match(MODERN_CHROME_UA_RE);
+  if (!match) return false;
+  const majorVersion = Number.parseInt(match[1], 10);
+  if (Number.isNaN(majorVersion) || majorVersion < 120) {
+    return false;
+  }
+  const secFetchDest = request.headers?.get?.("sec-fetch-dest");
+  const secFetchMode = request.headers?.get?.("sec-fetch-mode");
+  return !secFetchDest && !secFetchMode;
+}
+
 function isHtmlResponse(response) {
   const contentType = response.headers.get("content-type") || "";
   return contentType.toLowerCase().includes("text/html");
@@ -292,14 +317,21 @@ async function applyHardenedHtmlLoader(request, response) {
     });
   }
 
+  const spoofedChrome = isSuspiciousSpoofedChrome(request);
   let updatedHtml = html.replace(LEGACY_GOOGLE_LOADER_RE, HARDENED_GOOGLE_LOADER_SCRIPT);
-  if (response.status === 404 && !/data-adsense=["']off["']/i.test(updatedHtml)) {
+  if ((response.status === 404 || spoofedChrome) && !/data-adsense=["']off["']/i.test(updatedHtml)) {
     updatedHtml = updatedHtml.replace(/<body(\b[^>]*)>/i, '<body$1 data-adsense="off">');
+  }
+  if (spoofedChrome && !/data-pf-bot-gate=["']1["']/i.test(updatedHtml)) {
+    updatedHtml = updatedHtml.replace(/<body(\b[^>]*)>/i, '<body$1 data-pf-bot-gate="1">');
   }
 
   const headers = new Headers(response.headers);
   headers.delete("content-length");
   headers.delete("etag");
+  if (spoofedChrome) {
+    headers.set("X-PF-Bot-Gate", "missing-sec-fetch");
+  }
 
   return new Response(updatedHtml, {
     status: response.status,

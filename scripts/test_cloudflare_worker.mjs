@@ -122,7 +122,9 @@ assert.equal(response.status, 200);
 const homeHtml = await response.text();
 assert.match(homeHtml, /Pixel Flow/i);
 assert.match(homeHtml, /MIN_VISIBLE_MS_FOR_ADS = 4000/);
+assert.match(homeHtml, /MIN_SCROLL_PX_FOR_INTERACTION = 150/);
 assert.match(homeHtml, /America\/Sao_Paulo/);
+assert.doesNotMatch(homeHtml, /FALLBACK_VISIBLE_MS_FOR_ADS/);
 assert.doesNotMatch(homeHtml, /cancelTimerAndLoad/);
 assert.equal(response.headers.get("x-content-type-options"), "nosniff");
 
@@ -197,6 +199,46 @@ for (const exemptPath of ["/robots.txt", "/ads.txt", "/sitemap.xml"]) {
     headers: { "Accept-Language": "pt-BR" },
   });
   assert.equal(response.status, 200, `expected 200 for exempt path ${exemptPath}`);
+}
+
+// Spoofed modern Chrome UA missing Sec-Fetch-* still gets 200 HTML (SEO-safe) but disables ads & gtag
+response = await fetchPath("/level/1/", "pixelflowlevel.app", {
+  cf: { country: "US" },
+  headers: {
+    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/146.0.0.0 Safari/537.36",
+  },
+});
+assert.equal(response.status, 200);
+assert.equal(response.headers.get("x-pf-bot-gate"), "missing-sec-fetch");
+const spoofedHtml = await response.text();
+assert.match(spoofedHtml, /data-adsense="off"/);
+assert.match(spoofedHtml, /data-pf-bot-gate="1"/);
+
+// Real modern Chrome with Sec-Fetch-Dest passes without bot gate
+response = await fetchPath("/level/1/", "pixelflowlevel.app", {
+  cf: { country: "US" },
+  headers: {
+    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/146.0.0.0 Safari/537.36",
+    "Sec-Fetch-Dest": "document",
+    "Sec-Fetch-Mode": "navigate",
+  },
+});
+assert.equal(response.status, 200);
+assert.equal(response.headers.get("x-pf-bot-gate"), null);
+assert.doesNotMatch(await response.text(), /data-pf-bot-gate="1"/);
+
+// Googlebot / Mediapartners-Google without Sec-Fetch-* is never gated
+for (const botUa of [
+  "Mozilla/5.0 (compatible; Googlebot/2.1; +http://www.google.com/bot.html)",
+  "Mediapartners-Google",
+  "Mozilla/5.0 (Linux; Android 6.0.1; Nexus 5X Build/MMB29P) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Mobile Safari/537.36 (compatible; Googlebot/2.1; +http://www.google.com/bot.html)",
+]) {
+  response = await fetchPath("/level/1/", "pixelflowlevel.app", {
+    cf: { country: "US" },
+    headers: { "User-Agent": botUa },
+  });
+  assert.equal(response.status, 200);
+  assert.equal(response.headers.get("x-pf-bot-gate"), null);
 }
 
 // HEAD requests on HTML do not fail
