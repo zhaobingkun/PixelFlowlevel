@@ -40462,5 +40462,14 @@ window.PIXEL_FLOW_PLAYLIST = [
     "levelEnd": 2798,
     "slug": "level-2798",
     "videoId": "jxEcaYk7BxQ"
+  },
+  {
+    "title": "Pixel Flow level 2999",
+    "subtitle": "Pixel Flow level 2999",
+    "href": "https://www.youtube.com/watch?v=dKqrsBPMI-s",
+    "levelStart": 2999,
+    "levelEnd": 2999,
+    "slug": "level-2999",
+    "videoId": "dKqrsBPMI-s"
   }
 ]
